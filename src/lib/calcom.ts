@@ -106,6 +106,7 @@ function calcomDiagnostic(response: Response, payload: NonNullable<ReturnType<ty
   console.error("Cal.com booking rejected", {
     status: response.status,
     requestId: response.headers.get("x-request-id") ?? response.headers.get("request-id"),
+    retryAfter: response.headers.get("retry-after"),
     error,
     request: {
       start: payload.start,
@@ -137,6 +138,12 @@ export async function createCalcomBooking(lead: Lead) {
   if (!response.ok) {
     const body = await response.json().catch(() => null);
     calcomDiagnostic(response, payload, body);
+    if (response.status === 400 && body?.message === "email_domain_cannot_receive_mail") {
+      return { configured: true as const, conflict: false as const, emailRejected: true as const };
+    }
+    if (response.status === 429) {
+      return { configured: true as const, conflict: false as const, rateLimited: true as const };
+    }
     throw new Error("Не удалось создать бронирование.");
   }
   const data = (await response.json()) as { data?: { uid?: string; meetingUrl?: string; metadata?: { videoCallUrl?: string } } };

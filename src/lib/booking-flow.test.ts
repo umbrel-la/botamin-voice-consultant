@@ -106,6 +106,18 @@ describe("booking and notification", () => {
     expect(supabase.db.jobs.get(lead.id)).toMatchObject({ status: "failed", last_error: "Telegram API: chat not found" });
   });
 
+  it("keeps the selected slot and requests a different email when Cal.com cannot deliver mail", async () => {
+    const { call } = await prepareBooking();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    calcom.mockResolvedValueOnce(Response.json({ message: "email_domain_cannot_receive_mail" }, { status: 400 }));
+    const rejected = await call("confirm_booking", { consent: true });
+    expect(rejected).toMatchObject({ success: false, missing: ["рабочая почта"], lead: { bookingStatus: "pending_consent", workEmail: null, selectedSlot: { time: "09:40" } } });
+    expect(telegram).not.toHaveBeenCalled();
+    await call("save_work_email", { email: "updated@example.com" });
+    expect((await call("confirm_booking", { consent: true })).booking?.status).toBe("confirmed");
+    expect(telegram).toHaveBeenCalledTimes(1);
+  });
+
   it("preserves the booking and avoids sending Telegram again when receipt storage fails", async () => {
     const { lead, call } = await prepareBooking();
     vi.spyOn(console, "error").mockImplementation(() => undefined);

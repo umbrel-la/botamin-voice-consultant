@@ -223,6 +223,17 @@ export async function runLeadTool(
             output = result((await updateLead(leadId, sessionSecret, { bookingStatus: "conflict", selectedSlot: null }))!, false, "Это время уже занято. Запросите два других варианта.");
             break;
           }
+          if ("emailRejected" in booking) {
+            output = result((await updateLead(leadId, sessionSecret, { bookingStatus: "pending_consent", workEmail: null }))!, false,
+              "Календарь не может доставить письмо на этот домен. Укажите другой email и подтвердите запись ещё раз.",
+              { missing: ["рабочая почта"] });
+            break;
+          }
+          if ("rateLimited" in booking) {
+            output = result((await updateLead(leadId, sessionSecret, { bookingStatus: "pending_consent" }))!, false,
+              "Календарь временно ограничил запросы. Ваши данные сохранены. Повторите подтверждение чуть позже.");
+            break;
+          }
           if (!booking.bookingId) {
             output = result((await updateLead(leadId, sessionSecret, { bookingStatus: "failed" }))!, false, STORE_RETRY_MESSAGE);
             break;
