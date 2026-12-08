@@ -3,6 +3,7 @@ import "server-only";
 import type { BookingStatus, FunnelStage, Lead, NotificationJob, NotificationJobStatus, Slot, ToolResult } from "@/lib/lead-types";
 import { hashSessionSecret, sessionHashMatches } from "@/lib/session-secret";
 import { StoreUnavailableError } from "@/lib/store-errors";
+import { usableMeetingUrl } from "@/lib/meeting-url";
 
 type LeadRow = {
   id: string;
@@ -98,7 +99,7 @@ function rowToLead(row: LeadRow, sessionSecret = ""): Lead {
     selectedSlot: row.selected_slot,
     bookingStatus: row.booking_status,
     bookingId: row.cal_booking_id,
-    meetingUrl: row.meeting_url,
+    meetingUrl: usableMeetingUrl(row.meeting_url),
     notificationStatus: row.notification_status,
     lastUserMessage: row.last_user_message,
     conversationSummary: row.conversation_summary || "Диалог начат, данные о компании ещё не получены.",

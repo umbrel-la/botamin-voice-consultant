@@ -6,6 +6,7 @@ import { ru } from "date-fns/locale";
 import { SALES_MANAGER_CONFIG } from "@/lib/manager-config";
 import type { Slot } from "@/lib/lead-types";
 import type { Lead } from "@/lib/lead-types";
+import { usableMeetingUrl } from "@/lib/meeting-url";
 
 const CAL_API = "https://api.cal.com/v2";
 const zone = SALES_MANAGER_CONFIG.schedule.timeZone;
@@ -146,6 +147,24 @@ export async function createCalcomBooking(lead: Lead) {
     }
     throw new Error("Не удалось создать бронирование.");
   }
-  const data = (await response.json()) as { data?: { uid?: string; meetingUrl?: string; metadata?: { videoCallUrl?: string } } };
-  return { configured: true as const, conflict: false as const, bookingId: data.data?.uid ?? null, meetingUrl: data.data?.meetingUrl ?? data.data?.metadata?.videoCallUrl ?? null };
+  type BookingDetails = { uid?: string; meetingUrl?: string; metadata?: { videoCallUrl?: string } };
+  const { data } = (await response.json()) as { data?: BookingDetails };
+  const bookingId = data?.uid ?? null;
+  let meetingUrl = usableMeetingUrl(data?.meetingUrl) ?? usableMeetingUrl(data?.metadata?.videoCallUrl);
+  if (bookingId && !meetingUrl) {
+    try {
+      const lookup = await fetch(`${CAL_API}/bookings/${encodeURIComponent(bookingId)}`, {
+        headers: { Authorization: `Bearer ${apiKey}`, "cal-api-version": "2026-02-25" },
+        cache: "no-store",
+        signal: AbortSignal.timeout(3_000),
+      });
+      if (lookup.ok) {
+        const { data: details } = (await lookup.json()) as { data?: BookingDetails };
+        meetingUrl = usableMeetingUrl(details?.meetingUrl) ?? usableMeetingUrl(details?.metadata?.videoCallUrl);
+      }
+    } catch {
+      // The booking response already has an ID. A failed link lookup must not trigger another booking.
+    }
+  }
+  return { configured: true as const, conflict: false as const, bookingId, meetingUrl };
 }

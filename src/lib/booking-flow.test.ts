@@ -41,6 +41,7 @@ describe("booking and notification", () => {
       }
       if (input.startsWith("https://api.cal.com/v2/slots?")) return Response.json(calendarResponse);
       if (input === "https://api.cal.com/v2/bookings") return calcom(init);
+      if (input === "https://api.cal.com/v2/bookings/test-booking") return new Response(null, { status: 404 });
       if (input === "https://api.telegram.org/bottest-token/sendMessage") return telegram(init);
       throw new Error("Unexpected destination in booking test");
     });
@@ -104,6 +105,16 @@ describe("booking and notification", () => {
     const booked = await call("confirm_booking", { consent: true });
     expect(booked.lead).toMatchObject({ bookingStatus: "confirmed", notificationStatus: "failed" });
     expect(supabase.db.jobs.get(lead.id)).toMatchObject({ status: "failed", last_error: "Telegram API: chat not found" });
+  });
+
+  it("discards a Cal.com integration marker instead of sending it as a meeting link", async () => {
+    const { call } = await prepareBooking();
+    const marker = "integrations:google:meet";
+    calcom.mockResolvedValueOnce(Response.json({ data: { uid: "test-booking", meetingUrl: marker } }, { status: 201 }));
+    const booked = await call("confirm_booking", { consent: true });
+    expect(booked.booking).toMatchObject({ status: "confirmed", meetingUrl: null });
+    expect(String(telegram.mock.calls[0][0]?.body)).not.toContain(marker);
+    expect(String(telegram.mock.calls[0][0]?.body)).toContain("ещё не получена");
   });
 
   it("keeps the selected slot and requests a different email when Cal.com cannot deliver mail", async () => {
