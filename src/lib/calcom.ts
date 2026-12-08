@@ -18,6 +18,7 @@ function validSlot(start: Date, end: Date) {
     SALES_MANAGER_CONFIG.schedule.weekdays.includes(day as 1 | 2 | 3 | 4 | 5) &&
     hour >= SALES_MANAGER_CONFIG.schedule.startHour &&
     hour <= SALES_MANAGER_CONFIG.schedule.latestStartHour &&
+    (hour !== SALES_MANAGER_CONFIG.schedule.latestStartHour || local.getMinutes() === 0) &&
     end.getTime() - start.getTime() >= SALES_MANAGER_CONFIG.schedule.durationMinutes * 60_000
   );
 }
@@ -46,7 +47,7 @@ export async function getCalcomSlots(): Promise<
   if (!apiKey) return { configured: false, reason: "Календарная интеграция не настроена." };
 
   const now = new Date();
-  const tomorrow = addDays(toZonedTime(now, zone), 1);
+  const tomorrow = addDays(now, 1);
   const start = formatInTimeZone(tomorrow, zone, "yyyy-MM-dd");
   const end = formatInTimeZone(
     addDays(tomorrow, SALES_MANAGER_CONFIG.schedule.daysToSearch),
@@ -76,7 +77,7 @@ export async function getCalcomSlots(): Promise<
     .flat()
     .map(({ start, end: slotEnd }) => ({ start: new Date(start), end: new Date(slotEnd), rawStart: start, rawEnd: slotEnd }))
     .filter(({ start: slotStart, end: slotEnd }) => validSlot(slotStart, slotEnd))
-    .slice(0, 2)
+    .sort((a, b) => a.start.getTime() - b.start.getTime())
     .map(({ rawStart, rawEnd }) => toSlot(rawStart, rawEnd));
   return { configured: true, slots };
 }

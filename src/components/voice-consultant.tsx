@@ -66,6 +66,7 @@ export default function VoiceConsultant() {
   const [bookingReviewVisible, setBookingReviewVisible] = useState(false);
   const [meetingUrlCopied, setMeetingUrlCopied] = useState(false);
   const [bookingModalVisible, setBookingModalVisible] = useState(false);
+  const [resetting, setResetting] = useState(false);
 
   const sessionRef = useRef(session);
   const peerRef = useRef<RTCPeerConnection | null>(null);
@@ -82,6 +83,7 @@ export default function VoiceConsultant() {
   const reconnectTimerRef = useRef<number | null>(null);
   const manuallyEndedRef = useRef(false);
   const reconnectRef = useRef<() => void>(() => undefined);
+  const sessionVersionRef = useRef(0);
 
   const updateSession = useCallback((next: SessionState) => {
     sessionRef.current = next;
@@ -142,12 +144,14 @@ export default function VoiceConsultant() {
   }, [sendEvent]);
 
   const runTool = useCallback(async (name: string, args: Record<string, unknown>, callId?: string): Promise<ToolResult> => {
+    const sessionVersion = sessionVersionRef.current;
     const response = await fetch("/api/lead/tool", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ tool: name, args, callId }),
     });
     const result = (await response.json()) as ToolResult;
+    if (sessionVersion !== sessionVersionRef.current) return result;
     if (result.lead) setLead(result.lead);
     if (result.slots) setSlots(result.slots);
     if (name === "save_contact" || name === "save_work_email") {
@@ -167,7 +171,12 @@ export default function VoiceConsultant() {
       } catch {
         args = {};
       }
-      const result = await runTool(name, args, callId);
+      const channel = channelRef.current;
+      const result = await runTool(name, args, callId).catch(() => ({
+        success: false,
+        message: "Сервис временно недоступен. Повторите операцию.",
+      }));
+      if (channel !== channelRef.current) return null;
       sendEvent({
         type: "conversation.item.create",
         item: {
@@ -236,7 +245,7 @@ export default function VoiceConsultant() {
               "save_conversation_context",
               { lastUserMessage: event.transcript },
               crypto.randomUUID(),
-            );
+            ).catch(() => undefined);
           }
           break;
         case "response.output_audio_transcript.delta":
@@ -283,7 +292,7 @@ export default function VoiceConsultant() {
   }, [cleanupConnection]);
 
   const startConversation = async (resume = false) => {
-    if (startingRef.current) return;
+    if (startingRef.current || resetting) return;
     startingRef.current = true;
     if (resume) closeTransport();
     else cleanupConnection();
@@ -314,6 +323,10 @@ export default function VoiceConsultant() {
               autoGainControl: true,
             },
           });
+      if (manuallyEndedRef.current) {
+        media.getTracks().forEach((track) => track.stop());
+        return;
+      }
       streamRef.current = media;
 
       const tokenResponse = await fetch("/api/voice-session", {
@@ -328,6 +341,7 @@ export default function VoiceConsultant() {
       if (!tokenResponse.ok || !tokenData.value) {
         throw new Error(tokenData.error || "Не удалось получить временный ключ.");
       }
+      if (manuallyEndedRef.current) return;
       setLead(tokenData.lead ?? null);
 
       const peer = new RTCPeerConnection();
@@ -342,7 +356,7 @@ export default function VoiceConsultant() {
         void audio.play().catch(() => undefined);
       };
       const reconnectOnFailure = () => {
-        if (!manuallyEndedRef.current) reconnectRef.current();
+        if (!manuallyEndedRef.current && peerRef.current === peer) reconnectRef.current();
       };
       peer.onconnectionstatechange = () => {
         if (["failed", "disconnected"].includes(peer.connectionState)) {
@@ -395,6 +409,7 @@ export default function VoiceConsultant() {
         sdp: await sdpResponse.text(),
       });
     } catch (caught) {
+      if (manuallyEndedRef.current) return;
       if (resume) closeTransport();
       else cleanupConnection();
       const denied =
@@ -472,11 +487,26 @@ export default function VoiceConsultant() {
     setStatus("ended");
   };
 
-  const resetConversation = () => {
+  const resetConversation = async () => {
+    if (startingRef.current) {
+      setError("Подождите завершения подключения и повторите сброс.");
+      return;
+    }
     manuallyEndedRef.current = true;
     if (reconnectTimerRef.current !== null) window.clearTimeout(reconnectTimerRef.current);
     reconnectTimerRef.current = null;
     cleanupConnection();
+    setResetting(true);
+    try {
+      const response = await fetch("/api/voice-session", { method: "DELETE" });
+      if (!response.ok) throw new Error("Не удалось сбросить сеанс");
+    } catch {
+      setError("Не удалось начать заново. Повторите попытку.");
+      return;
+    } finally {
+      setResetting(false);
+    }
+    sessionVersionRef.current += 1;
     handledCallsRef.current.clear();
     activeResponseIdRef.current = null;
     responseRequestedRef.current = false;
@@ -485,6 +515,7 @@ export default function VoiceConsultant() {
     setLead(null);
     setSlots([]);
     setBookingReviewVisible(false);
+    setBookingModalVisible(false);
     setMeetingUrlCopied(false);
     setError(null);
     setStatus("idle");
@@ -508,7 +539,7 @@ export default function VoiceConsultant() {
   const requestTool = async (tool: string, args: Record<string, unknown>) => {
     try {
       const result = await runTool(tool, args, crypto.randomUUID());
-      if (!result.success) setError(result.message);
+      setError(result.success ? null : result.message);
       return result;
     } catch {
       setError("Сервис временно недоступен. Попробуйте ещё раз.");
@@ -592,14 +623,14 @@ export default function VoiceConsultant() {
 
             {error && (
               <div className="nexus-error" role="alert">
-                <strong>Не удалось подключиться</strong>
+                <strong>{status === "error" ? "Ошибка голосового соединения" : "Сообщение"}</strong>
                 <p>{error}</p>
               </div>
             )}
 
             <div className="nexus-controls">
               {!active && status !== "ended" && (
-                <button onClick={() => void startConversation()} className="nexus-button">
+                <button onClick={() => void startConversation()} disabled={resetting} className="nexus-button">
                   <span>◉</span> Начать разговор
                 </button>
               )}
@@ -618,7 +649,7 @@ export default function VoiceConsultant() {
                       <span>↻</span> Повторить подключение
                     </button>
                   )}
-                  <button onClick={resetConversation} className="nexus-button">
+                  <button onClick={() => void resetConversation()} disabled={resetting} className="nexus-button">
                     <span>↻</span> Начать заново
                   </button>
                 </>
@@ -664,19 +695,21 @@ export default function VoiceConsultant() {
                   {slots.length === 0 ? (
                     <button className="slot-button" onClick={() => void requestTool("get_available_slots", {})}>Показать свободные слоты</button>
                   ) : slots.map((slot) => (
-                    <button key={slot.id} className={`slot-button ${lead.selectedSlot?.id === slot.id ? "is-selected" : ""}`} onClick={() => void requestTool("select_slot", { slot })}>
+                      <button key={slot.id} disabled={bookingBusy || lead.bookingStatus === "confirmed"} className={`slot-button ${lead.selectedSlot?.id === slot.id ? "is-selected" : ""}`} onClick={() => void requestTool("select_slot", { slot })}>
                       {slot.label} · МСК
                     </button>
                   ))}
-                  <button className="text-action" onClick={() => void requestTool("get_available_slots", {})}>Другие варианты</button>
+                  {slots.length > 0 && lead.bookingStatus !== "confirmed" && (
+                    <button className="text-action" onClick={() => void requestTool("get_available_slots", { more: true })}>Другие варианты</button>
+                  )}
                 </div>
               </div>
               <div>
                 <h2>Контакты</h2>
                 <div className="contact-form">
-                  <input aria-label="Имя" placeholder="Имя" defaultValue={lead.name ?? ""} onBlur={(event) => void requestTool("save_name", { name: event.currentTarget.value })} />
-                  <input aria-label="Телефон или Telegram" placeholder="Телефон или @telegram" defaultValue={lead.phone ?? lead.telegram ?? ""} onBlur={(event) => { const value = event.currentTarget.value; void requestTool("save_contact", { type: value.trim().startsWith("@") ? "telegram" : "phone", value }); }} />
-                  <input aria-label="Рабочая почта" placeholder="Рабочая почта" type="email" defaultValue={lead.workEmail ?? ""} onBlur={(event) => void requestTool("save_work_email", { email: event.currentTarget.value })} />
+                  <input key={`name-${lead.name}`} aria-label="Имя" placeholder="Имя" defaultValue={lead.name ?? ""} onBlur={(event) => { if (event.currentTarget.value !== (lead.name ?? "")) void requestTool("save_name", { name: event.currentTarget.value }); }} />
+                  <input key={`contact-${lead.phone ?? lead.telegram}`} aria-label="Телефон или Telegram" placeholder="Телефон или @telegram" defaultValue={lead.phone ?? lead.telegram ?? ""} onBlur={(event) => { const value = event.currentTarget.value; if (value !== (lead.phone ?? lead.telegram ?? "")) void requestTool("save_contact", { type: value.trim().startsWith("@") ? "telegram" : "phone", value }); }} />
+                  <input key={`email-${lead.workEmail}`} aria-label="Рабочая почта" placeholder="Рабочая почта" type="email" defaultValue={lead.workEmail ?? ""} onBlur={(event) => { if (event.currentTarget.value !== (lead.workEmail ?? "")) void requestTool("save_work_email", { email: event.currentTarget.value }); }} />
                 </div>
               </div>
             </div>

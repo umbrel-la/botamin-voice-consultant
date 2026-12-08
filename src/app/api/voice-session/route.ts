@@ -7,6 +7,12 @@ import { buildRealtimeResumeInstructions } from "@/lib/resume-context";
 
 export const runtime = "nodejs";
 
+export function DELETE() {
+  const response = new NextResponse(null, { status: 204 });
+  response.cookies.delete("botamin_lead");
+  return response;
+}
+
 async function readLeadSession(request: Request) {
   const header = request.headers.get("cookie")
     ?.split(";")

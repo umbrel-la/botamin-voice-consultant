@@ -30,11 +30,12 @@ export async function notifyTelegram(lead: Lead) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ chat_id: chatId, text: telegramMessage(lead) }),
     cache: "no-store",
+    signal: AbortSignal.timeout(10_000),
   });
   const json = (await response.json().catch(() => null)) as {
     ok?: boolean; description?: string; result?: { message_id?: number };
   } | null;
-  if (!response.ok || !json?.ok) {
+  if (!response.ok || !json?.ok || typeof json.result?.message_id !== "number") {
     const detail = json?.description ?? `HTTP ${response.status}`;
     console.error("Telegram notification rejected", {
       status: response.status,
@@ -43,5 +44,5 @@ export async function notifyTelegram(lead: Lead) {
     });
     throw new Error(`Telegram API: ${detail}`);
   }
-  return { configured: true as const, messageId: String(json.result?.message_id ?? "") };
+  return { configured: true as const, messageId: String(json.result.message_id) };
 }

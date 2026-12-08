@@ -50,13 +50,15 @@ export function createFakeSupabase() {
       }
       if (method === "PATCH" && id && body) {
         const current = db.leads.get(id);
-        if (!current) return json(200, []);
+        const expectedUpdatedAt = eqValue(url.searchParams, "updated_at");
+        if (!current || (expectedUpdatedAt && current.updated_at !== expectedUpdatedAt)) return json(200, []);
         const next = { ...current };
         for (const [key, value] of Object.entries(body)) {
           if (value !== undefined) next[key] = value;
         }
         db.leads.set(id, next);
-        return json(200, []);
+        const prefer = new Headers(init?.headers).get("Prefer");
+        return json(200, prefer === "return=representation" ? [next] : []);
       }
     }
 

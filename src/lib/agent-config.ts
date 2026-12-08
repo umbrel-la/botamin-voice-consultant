@@ -26,8 +26,8 @@ export const REALTIME_TOOLS = [
     type: "function",
     name: "get_available_slots",
     description:
-      "Возвращает до двух реально свободных слотов по Москве. Обязательно вызывать перед любым предложением времени.",
-    parameters: { type: "object", properties: {}, additionalProperties: false },
+      "Возвращает до двух реально свободных слотов по Москве. Обязательно вызывать перед любым предложением времени. Если клиент просит другие варианты, передай more=true.",
+    parameters: { type: "object", properties: { more: { type: "boolean" } }, additionalProperties: false },
   },
   {
     type: "function",

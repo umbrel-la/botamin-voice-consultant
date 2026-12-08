@@ -185,15 +185,24 @@ export async function getLeadById(leadId: string) {
   return row ? rowToLead(row) : null;
 }
 
-export async function updateLeadFields(leadId: string, sessionSecret: string, update: Partial<Lead>) {
+export async function updateLeadFields(leadId: string, sessionSecret: string, update: Partial<Lead>, expectedUpdatedAt?: string) {
   const current = await getLeadBySession(leadId, sessionSecret);
   if (!current) return null;
-  const response = await restFetch(`leads?id=eq.${leadId}`, {
+  const version = expectedUpdatedAt ? `&updated_at=eq.${encodeURIComponent(expectedUpdatedAt)}` : "";
+  const body = patchBody(update);
+  if (expectedUpdatedAt) {
+    body.updated_at = new Date(Math.max(Date.now(), Date.parse(expectedUpdatedAt) + 1)).toISOString();
+  }
+  const response = await restFetch(`leads?id=eq.${leadId}${version}`, {
     method: "PATCH",
-    headers: headers("return=minimal"),
-    body: JSON.stringify(patchBody(update)),
+    headers: headers(expectedUpdatedAt ? "return=representation" : "return=minimal"),
+    body: JSON.stringify(body),
   });
   if (!response.ok) throw new StoreUnavailableError();
+  if (expectedUpdatedAt) {
+    const [row] = await response.json() as LeadRow[];
+    return row ? rowToLead(row, sessionSecret) : null;
+  }
   return getLeadBySession(leadId, sessionSecret);
 }
 

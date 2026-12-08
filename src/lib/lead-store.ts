@@ -126,9 +126,9 @@ function definedFields<T extends object>(value: T): Partial<T> {
   ) as Partial<T>;
 }
 
-export async function updateLead(leadId: string, sessionSecret: string, update: Partial<Lead>) {
+export async function updateLead(leadId: string, sessionSecret: string, update: Partial<Lead>, expectedUpdatedAt?: string) {
   const current = await getLead(leadId, sessionSecret);
-  if (!current) return null;
+  if (!current || (expectedUpdatedAt && current.updatedAt !== expectedUpdatedAt)) return null;
   const stages = update.stages
     ? Array.from(new Set([...(current.stages || []), ...update.stages]))
     : current.stages;
@@ -139,8 +139,8 @@ export async function updateLead(leadId: string, sessionSecret: string, update: 
     patch.conversationSummary = buildConversationSummary(merged);
   }
   if (usesDurableStore()) {
-    const persisted = await updateLeadFields(leadId, sessionSecret, patch);
-    if (!persisted) throw new StoreUnavailableError();
+    const persisted = await updateLeadFields(leadId, sessionSecret, patch, expectedUpdatedAt);
+    if (!persisted && !expectedUpdatedAt) throw new StoreUnavailableError();
     return persisted;
   }
   const next = { ...merged, conversationSummary: patch.conversationSummary ?? merged.conversationSummary };

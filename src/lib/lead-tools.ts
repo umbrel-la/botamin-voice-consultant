@@ -3,7 +3,6 @@ import "server-only";
 import { randomUUID } from "crypto";
 import { createCalcomBooking, getCalcomSlots } from "@/lib/calcom";
 import {
-  enqueueNotification,
   finishNotification,
   getLead,
   getSlots,
@@ -25,24 +24,24 @@ function result(lead: Lead, success: boolean, message: string, extra: Omit<ToolR
   return { success, message, lead: toPublicLead(lead), ...extra };
 }
 
-async function notifyManagerImmediately(leadId: string, sessionSecret: string) {
-  const lead = await getLead(leadId, sessionSecret);
-  if (!lead) return null;
+function confirmedBooking(lead: Lead, message: string) {
+  return result(lead, true, message, { booking: { status: "confirmed", slot: lead.selectedSlot, meetingUrl: lead.meetingUrl } });
+}
 
+async function notifyManagerImmediately(lead: Lead) {
+  const { id: leadId, sessionSecret } = lead;
   await startNotificationAttempt(leadId);
+  let delivery: Awaited<ReturnType<typeof notifyTelegram>>;
   try {
-    const delivery = await notifyTelegram(lead);
-    if (!delivery.configured) {
-      await finishNotification(leadId, "not_configured", { lastError: null, messageId: null });
-      return updateLead(leadId, sessionSecret, { notificationStatus: "not_configured" });
-    }
-    await finishNotification(leadId, "sent", { lastError: null, messageId: delivery.messageId });
-    return updateLead(leadId, sessionSecret, { notificationStatus: "sent" });
+    delivery = await notifyTelegram(lead);
   } catch (error) {
     const lastError = error instanceof Error ? error.message : "Telegram notification failed";
     await finishNotification(leadId, "failed", { lastError, messageId: null });
     return updateLead(leadId, sessionSecret, { notificationStatus: "failed" });
   }
+  const status = delivery.configured ? "sent" : "not_configured";
+  await finishNotification(leadId, status, { lastError: null, messageId: delivery.configured ? delivery.messageId : null });
+  return updateLead(leadId, sessionSecret, { notificationStatus: status });
 }
 
 export async function runLeadTool(
@@ -54,10 +53,10 @@ export async function runLeadTool(
 ): Promise<ToolResult> {
   return withLeadLock(leadId, async () => {
     try {
-      const cached = await getToolCall(leadId, callId);
-      if (cached) return cached as ToolResult;
       const lead = await getLead(leadId, sessionSecret);
       if (!lead) return { success: false, message: STORE_RETRY_MESSAGE };
+      const cached = await getToolCall(leadId, callId);
+      if (cached) return cached as ToolResult;
 
       let output: ToolResult;
       switch (toolName) {
@@ -98,9 +97,16 @@ export async function runLeadTool(
             const cal = await getCalcomSlots();
             if (!cal.configured) output = result(lead, false, cal.reason);
             else {
-              await saveSlots(leadId, sessionSecret, cal.slots);
+              const previous = args.more === true ? await getSlots(leadId, sessionSecret) : [];
+              const after = previous.at(-1)?.startAtUtc;
+              const slots = cal.slots.filter((slot) => !after || slot.startAtUtc > after).slice(0, 2);
+              if (after && !slots.length) {
+                output = result(lead, false, "Более поздних свободных слотов пока нет.");
+                break;
+              }
+              await saveSlots(leadId, sessionSecret, slots);
               const latest = (await getLead(leadId, sessionSecret)) ?? lead;
-              output = result(latest, true, cal.slots.length ? "Получены доступные слоты." : "Свободных слотов пока нет.", { slots: cal.slots });
+              output = result(latest, true, slots.length ? "Получены доступные слоты." : "Свободных слотов пока нет.", { slots });
             }
           } catch {
             output = result(lead, false, "Не удалось проверить календарь. Попробуйте запросить варианты чуть позже.");
@@ -108,12 +114,18 @@ export async function runLeadTool(
           break;
         }
         case "select_slot": {
+          if (lead.bookingId || lead.bookingStatus === "confirmed" || lead.bookingStatus === "booking") {
+            output = result(lead, false, "Время нельзя изменить после начала подтверждения записи.");
+            break;
+          }
           const slotId = typeof args.slot === "object" && args.slot ? (args.slot as { id?: string }).id : "";
           const slot = (await getSlots(leadId, sessionSecret)).find((item) => item.id === slotId);
           if (!slot) output = result(lead, false, "Выберите один из вариантов, возвращённых календарём.");
           else {
-            const updated = (await updateLead(leadId, sessionSecret, { selectedSlot: slot, bookingStatus: "selected" }))!;
-            output = result(updated, true, "Время выбрано.", { booking: { status: "selected", slot, meetingUrl: null } });
+            const updated = await updateLead(leadId, sessionSecret, { selectedSlot: slot, bookingStatus: "selected" }, lead.updatedAt);
+            output = updated
+              ? result(updated, true, "Время выбрано.", { booking: { status: "selected", slot, meetingUrl: null } })
+              : { success: false, message: "Данные изменились. Выберите время ещё раз." };
           }
           break;
         }
@@ -124,8 +136,8 @@ export async function runLeadTool(
           if (!valid) output = result(lead, false, type === "phone" ? "Телефон должен содержать минимум 10 цифр." : "Telegram должен начинаться с @ и содержать минимум 5 символов.");
           else {
             const updated = (await updateLead(leadId, sessionSecret, {
-              phone: type === "phone" ? value : undefined,
-              telegram: type === "telegram" ? value : undefined,
+              phone: type === "phone" ? value : null,
+              telegram: type === "telegram" ? value : null,
             }))!;
             output = result(updated, true, "Контакт сохранён.");
           }
@@ -146,7 +158,16 @@ export async function runLeadTool(
           break;
         }
         case "confirm_booking": {
-          const latest = (await getLead(leadId, sessionSecret)) ?? lead;
+          const latest = lead;
+          if (latest.bookingStatus === "confirmed" || latest.bookingId) {
+            const confirmed = latest.bookingStatus === "confirmed" ? latest : (await updateLead(
+              leadId, sessionSecret, { bookingStatus: "confirmed", stages: ["booking_confirmed"] },
+            ))!;
+            return confirmedBooking(confirmed, "Встреча уже подтверждена.");
+          }
+          if (latest.bookingStatus === "booking") {
+            return result(latest, false, "Запись уже подтверждается. Проверьте результат через несколько секунд.");
+          }
           const missing = [
             !latest.selectedSlot && "выбранное время",
             !latest.name && "имя",
@@ -158,11 +179,13 @@ export async function runLeadTool(
             output = result(latest, false, `Для записи не хватает: ${missing.join(", ")}.`, { missing });
             break;
           }
-          if (latest.bookingStatus === "confirmed") {
-            output = result(latest, true, "Встреча уже подтверждена.", { booking: { status: latest.bookingStatus, slot: latest.selectedSlot, meetingUrl: latest.meetingUrl } });
-            break;
+          const bookingLead = await updateLead(
+            leadId, sessionSecret, { bookingStatus: "booking", stages: ["booking_attempted"] }, latest.updatedAt,
+          );
+          if (!bookingLead) {
+            return { success: false, message: "Данные записи изменились. Проверьте их и повторите подтверждение." };
           }
-          const bookingLead = (await updateLead(leadId, sessionSecret, { bookingStatus: "booking", stages: ["booking_attempted"] }))!;
+          let booking: Awaited<ReturnType<typeof createCalcomBooking>>;
           try {
             const refreshed = await getCalcomSlots();
             if (!refreshed.configured) {
@@ -170,31 +193,38 @@ export async function runLeadTool(
               break;
             }
             if (!refreshed.slots.some((slot) => slot.id === bookingLead.selectedSlot?.id)) {
-              await saveSlots(leadId, sessionSecret, refreshed.slots);
-              output = result((await updateLead(leadId, sessionSecret, { bookingStatus: "conflict" }))!, false, "Выбранное время уже занято. Выберите другой вариант.", { slots: refreshed.slots });
+              const slots = refreshed.slots.slice(0, 2);
+              await saveSlots(leadId, sessionSecret, slots);
+              output = result((await updateLead(leadId, sessionSecret, { bookingStatus: "conflict", selectedSlot: null }))!, false, "Выбранное время уже занято. Выберите другой вариант.", { slots });
               break;
             }
-            const booking = await createCalcomBooking(bookingLead);
-            if (!booking.configured) {
-              output = result((await updateLead(leadId, sessionSecret, { bookingStatus: "pending_consent" }))!, false, "Интеграция календаря пока не настроена. Запись не создана.");
-            } else if (booking.conflict) {
-              output = result((await updateLead(leadId, sessionSecret, { bookingStatus: "conflict" }))!, false, "Это время уже занято. Запросите два других варианта.");
-            } else if (!booking.bookingId) {
-              output = result((await updateLead(leadId, sessionSecret, { bookingStatus: "failed" }))!, false, STORE_RETRY_MESSAGE);
-            } else {
-              let updated = (await updateLead(leadId, sessionSecret, {
-                bookingStatus: "confirmed", bookingId: booking.bookingId, meetingUrl: booking.meetingUrl,
-                notificationStatus: "pending",
-                stages: ["booking_confirmed"],
-              }))!;
-              await enqueueNotification(leadId);
-              updated = (await notifyManagerImmediately(leadId, sessionSecret)) ?? updated;
-              output = result(updated, true, "Встреча назначена.", { booking: { status: "confirmed", slot: updated.selectedSlot, meetingUrl: updated.meetingUrl } });
-            }
+            booking = await createCalcomBooking(bookingLead);
           } catch {
             output = result((await updateLead(leadId, sessionSecret, { bookingStatus: "failed" }))!, false, "Не удалось подтвердить запись. Повторите позже.");
+            break;
           }
-          break;
+          if (!booking.configured) {
+            output = result((await updateLead(leadId, sessionSecret, { bookingStatus: "pending_consent" }))!, false, "Интеграция календаря пока не настроена. Запись не создана.");
+            break;
+          }
+          if (booking.conflict) {
+            output = result((await updateLead(leadId, sessionSecret, { bookingStatus: "conflict", selectedSlot: null }))!, false, "Это время уже занято. Запросите два других варианта.");
+            break;
+          }
+          if (!booking.bookingId) {
+            output = result((await updateLead(leadId, sessionSecret, { bookingStatus: "failed" }))!, false, STORE_RETRY_MESSAGE);
+            break;
+          }
+          let updated = (await updateLead(leadId, sessionSecret, {
+            bookingStatus: "confirmed", bookingId: booking.bookingId, meetingUrl: booking.meetingUrl,
+            notificationStatus: "pending", stages: ["booking_confirmed"],
+          }))!;
+          try {
+            updated = (await notifyManagerImmediately(updated)) ?? updated;
+          } catch (error) {
+            console.error("Could not record Telegram notification result", { leadId, error });
+          }
+          return confirmedBooking(updated, "Встреча назначена.");
         }
         case "save_qualification": {
           const updated = (await updateLead(leadId, sessionSecret, {
