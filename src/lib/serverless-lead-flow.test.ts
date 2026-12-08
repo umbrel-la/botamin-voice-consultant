@@ -167,4 +167,13 @@ describe("serverless lead session", () => {
     expect(restored.id).toBe(created.id);
     expect(restored.name).toBeNull();
   });
+
+  it("rejects a product substituted by the voice model and accepts the exact phrase", async () => {
+    const created = await createLead();
+    const voiceTranscript = "Мы продаём подсвечники для B2B.";
+    const call = (activity: string) => runLeadTool(created.id, created.sessionSecret,
+      "save_company_activity", { activity, voiceTranscript });
+    expect((await call("Светодиодные светильники для B2B")).success).toBe(false);
+    expect((await call("подсвечники для B2B")).lead?.companyActivity).toBe("подсвечники для B2B");
+  });
 });

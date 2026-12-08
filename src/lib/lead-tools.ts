@@ -20,6 +20,10 @@ import type { ContactType, Lead, ToolResult } from "@/lib/lead-types";
 
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
+function normalizedQuote(value: string) {
+  return value.toLowerCase().replace(/ё/g, "е").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
 function result(lead: Lead, success: boolean, message: string, extra: Omit<ToolResult, "success" | "message" | "lead"> = {}): ToolResult {
   return { success, message, lead: toPublicLead(lead), ...extra };
 }
@@ -62,6 +66,14 @@ export async function runLeadTool(
       switch (toolName) {
         case "save_company_activity": {
           const activity = String(args.activity ?? "").trim();
+          if (typeof args.voiceTranscript === "string" && activity) {
+            const quote = normalizedQuote(activity);
+            const transcript = normalizedQuote(args.voiceTranscript);
+            if (!quote || !` ${transcript} `.includes(` ${quote} `)) {
+              output = result(lead, false, "Деятельность не совпадает с расшифровкой. Сохрани точный фрагмент реплики, не меняя название товара.");
+              break;
+            }
+          }
           output = activity
             ? result((await updateLead(leadId, sessionSecret, { companyActivity: activity }))!, true, "Деятельность компании сохранена.")
             : result(lead, false, "Уточните, пожалуйста, чем занимается компания.");

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildConversationSummary, buildRealtimeResumeInstructions } from "./resume-context";
+import { buildConversationSummary, buildRealtimeResumeInstructions, buildRealtimeTurnInstructions } from "./resume-context";
 import type { Lead } from "./lead-types";
 
 const lead: Lead = {
@@ -26,5 +26,17 @@ describe("Realtime resume context", () => {
     expect(instructions).toContain("Не здоровайся заново");
     expect(instructions).toContain(lead.companyActivity);
     expect(instructions).toContain(lead.lastUserMessage);
+  });
+
+  it("keeps the full instructions and asks only for the missing contact after slot and email", () => {
+    const instructions = buildRealtimeTurnInstructions("BASE RULES", {
+      ...lead, companyActivity: "Мы продаём подсвечники для B2B", name: "Дмитрий", workEmail: "test@example.com",
+      selectedSlot: { id: "slot", startAtUtc: "", endAtUtc: "", label: "Среда в 09:20", date: "", time: "09:20", timeZone: "Europe/Moscow", durationMinutes: 20 },
+      bookingStatus: "selected",
+    }, [], { kind: "tool", transcript: "Меня зовут Дмитрий" });
+    expect(instructions).toContain("BASE RULES");
+    expect(instructions).toContain("подсвечники");
+    expect(instructions).toContain("Следующее недостающее поле — телефон или Telegram");
+    expect(instructions).not.toContain("test@example.com");
   });
 });

@@ -7,6 +7,8 @@ import {
   type SessionState,
 } from "@/lib/business";
 import type { PublicLead, Slot, ToolResult } from "@/lib/lead-types";
+import { SYSTEM_PROMPT } from "@/lib/agent-config";
+import { buildRealtimeTurnInstructions, type RealtimeTurn } from "@/lib/resume-context";
 
 type CallStatus =
   | "idle"
@@ -25,6 +27,7 @@ type TranscriptLine = {
 
 type RealtimeEvent = {
   type: string;
+  item_id?: string;
   transcript?: string;
   delta?: string;
   name?: string;
@@ -84,6 +87,12 @@ export default function VoiceConsultant() {
   const manuallyEndedRef = useRef(false);
   const reconnectRef = useRef<() => void>(() => undefined);
   const sessionVersionRef = useRef(0);
+  const savedLeadRef = useRef<PublicLead | null>(null);
+  const offeredSlotsRef = useRef<Slot[]>([]);
+  const pendingTurnRef = useRef<RealtimeTurn | null>(null);
+  const lastTurnTranscriptRef = useRef("");
+  const pendingInputsRef = useRef(new Set<string>());
+  const processingToolsRef = useRef(false);
 
   const updateSession = useCallback((next: SessionState) => {
     sessionRef.current = next;
@@ -132,15 +141,17 @@ export default function VoiceConsultant() {
     }
   }, []);
 
-  const requestResponse = useCallback((instructions?: string) => {
-    if (activeResponseIdRef.current || responseRequestedRef.current) return false;
+  const flushResponse = useCallback(() => {
+    const turn = pendingTurnRef.current;
+    if (!turn || activeResponseIdRef.current || responseRequestedRef.current
+      || pendingInputsRef.current.size || processingToolsRef.current || channelRef.current?.readyState !== "open") return;
+    pendingTurnRef.current = null;
+    lastTurnTranscriptRef.current = turn.transcript ?? "";
     responseRequestedRef.current = true;
-    sendEvent(
-      instructions
-        ? { type: "response.create", response: { instructions } }
-        : { type: "response.create" },
-    );
-    return true;
+    sendEvent({
+      type: "response.create",
+      response: { instructions: buildRealtimeTurnInstructions(SYSTEM_PROMPT, savedLeadRef.current, offeredSlotsRef.current, turn) },
+    });
   }, [sendEvent]);
 
   const runTool = useCallback(async (name: string, args: Record<string, unknown>, callId?: string): Promise<ToolResult> => {
@@ -152,8 +163,14 @@ export default function VoiceConsultant() {
     });
     const result = (await response.json()) as ToolResult;
     if (sessionVersion !== sessionVersionRef.current) return result;
-    if (result.lead) setLead(result.lead);
-    if (result.slots) setSlots(result.slots);
+    if (result.lead && (!savedLeadRef.current || Date.parse(result.lead.updatedAt) >= Date.parse(savedLeadRef.current.updatedAt))) {
+      savedLeadRef.current = result.lead;
+      setLead(result.lead);
+    }
+    if (result.slots) {
+      offeredSlotsRef.current = result.slots;
+      setSlots(result.slots);
+    }
     if (name === "save_contact" || name === "save_work_email") {
       setTranscript((lines) => lines.map((line) => line.role === "user" ? { ...line, text: maskSensitiveText(line.text) } : line));
     }
@@ -171,6 +188,7 @@ export default function VoiceConsultant() {
       } catch {
         args = {};
       }
+      if (name === "save_company_activity") args = { ...args, voiceTranscript: lastTurnTranscriptRef.current };
       const channel = channelRef.current;
       const result = await runTool(name, args, callId).catch(() => ({
         success: false,
@@ -194,6 +212,7 @@ export default function VoiceConsultant() {
     async (event: RealtimeEvent) => {
       switch (event.type) {
         case "input_audio_buffer.speech_started":
+          pendingInputsRef.current.add(event.item_id ?? "pending");
           setStatus("listening");
           break;
         case "response.created":
@@ -205,30 +224,29 @@ export default function VoiceConsultant() {
           setStatus("speaking");
           break;
         case "response.done": {
+          const channel = channelRef.current;
           const responseId = event.response?.id;
           activeResponseIdRef.current = null;
           responseRequestedRef.current = false;
           finalizeAssistantBubble(responseId);
           setStatus("listening");
-          const calledTools = await Promise.all(
-            (event.response?.output ?? [])
-            ?.filter((item) => item.type === "function_call")
-            .map((item) =>
-              handleFunctionCall(
-                item.name,
-                item.call_id,
-                item.arguments,
-              ),
-            ),
-          );
-          if (calledTools.some(Boolean)) {
-            const slotsWereReturned = calledTools.includes("get_available_slots");
-            requestResponse(
-              slotsWereReturned
-                ? "Коротко переспроси, какой из полученных слотов выбирает клиент. Не выбирай слот за него."
-                : undefined,
-            );
+          const tools = event.response?.status === "completed"
+            ? (event.response.output ?? []).filter((item) => item.type === "function_call") : [];
+          if (tools.length) {
+            processingToolsRef.current = true;
+            let calledTool = false;
+            for (const item of tools) {
+              if (channel !== channelRef.current) return;
+              const handled = await handleFunctionCall(item.name, item.call_id, item.arguments);
+              if (handled) calledTool = true;
+            }
+            if (channel !== channelRef.current) return;
+            processingToolsRef.current = false;
+            if (calledTool && !pendingTurnRef.current) {
+              pendingTurnRef.current = { kind: "tool", transcript: lastTurnTranscriptRef.current };
+            }
           }
+          flushResponse();
           break;
         }
         case "response.cancelled":
@@ -237,8 +255,12 @@ export default function VoiceConsultant() {
           responseRequestedRef.current = false;
           finalizeAssistantBubble(event.response?.id);
           setStatus("listening");
+          flushResponse();
           break;
         case "conversation.item.input_audio_transcription.completed":
+        case "conversation.item.input_audio_transcription.failed": {
+          pendingInputsRef.current.delete(event.item_id ?? "pending");
+          pendingInputsRef.current.delete("pending");
           if (event.transcript) {
             appendTranscript("user", event.transcript);
             void runTool(
@@ -247,7 +269,10 @@ export default function VoiceConsultant() {
               crypto.randomUUID(),
             ).catch(() => undefined);
           }
+          pendingTurnRef.current = { kind: "user", transcript: event.transcript ?? "" };
+          flushResponse();
           break;
+        }
         case "response.output_audio_transcript.delta":
           if (event.delta) appendAssistantDelta(event.delta, activeResponseIdRef.current);
           break;
@@ -258,7 +283,7 @@ export default function VoiceConsultant() {
           break;
         case "error":
           if ((event.error?.message || "").includes("active response")) {
-            setError("Ответ ещё формируется. Продолжаем разговор.");
+            responseRequestedRef.current = false;
           } else {
             setError(event.error?.message || "Ошибка Realtime API.");
             setStatus("error");
@@ -266,7 +291,7 @@ export default function VoiceConsultant() {
           break;
       }
     },
-    [appendAssistantDelta, appendTranscript, finalizeAssistantBubble, handleFunctionCall, requestResponse, runTool],
+    [appendAssistantDelta, appendTranscript, finalizeAssistantBubble, flushResponse, handleFunctionCall, runTool],
   );
 
   const closeTransport = useCallback(() => {
@@ -299,6 +324,10 @@ export default function VoiceConsultant() {
     if (!resume) handledCallsRef.current.clear();
     activeResponseIdRef.current = null;
     responseRequestedRef.current = false;
+    processingToolsRef.current = false;
+    pendingInputsRef.current.clear();
+    pendingTurnRef.current = null;
+    lastTurnTranscriptRef.current = "";
     activeAssistantBubbleRef.current = null;
     if (!resume) {
       manuallyEndedRef.current = false;
@@ -336,13 +365,17 @@ export default function VoiceConsultant() {
         value?: string;
         error?: string;
         lead?: PublicLead;
+        slots?: Slot[];
         resumed?: boolean;
       };
       if (!tokenResponse.ok || !tokenData.value) {
         throw new Error(tokenData.error || "Не удалось получить временный ключ.");
       }
       if (manuallyEndedRef.current) return;
-      setLead(tokenData.lead ?? null);
+      savedLeadRef.current = tokenData.lead ?? null;
+      offeredSlotsRef.current = tokenData.slots ?? [];
+      setLead(savedLeadRef.current);
+      setSlots(offeredSlotsRef.current);
 
       const peer = new RTCPeerConnection();
       peerRef.current = peer;
@@ -372,6 +405,7 @@ export default function VoiceConsultant() {
       const channel = peer.createDataChannel("oai-events");
       channelRef.current = channel;
       channel.onmessage = (message) => {
+        if (channelRef.current !== channel) return;
         try {
           void handleEvent(JSON.parse(message.data) as RealtimeEvent);
         } catch {
@@ -381,9 +415,8 @@ export default function VoiceConsultant() {
       channel.onopen = () => {
         reconnectAttemptsRef.current = 0;
         setError(null);
-        requestResponse(tokenData.resumed
-          ? "Продолжи диалог по переданному сервером контексту с единственного следующего логичного шага. Не здоровайся заново."
-          : "Поздоровайся сейчас дословно фразой из первого шага и задай только вопрос о деятельности компании.");
+        pendingTurnRef.current ??= { kind: tokenData.resumed ? "resume" : "greeting" };
+        flushResponse();
       };
       channel.onclose = reconnectOnFailure;
       channel.onerror = reconnectOnFailure;
@@ -507,6 +540,8 @@ export default function VoiceConsultant() {
       setResetting(false);
     }
     sessionVersionRef.current += 1;
+    savedLeadRef.current = null;
+    offeredSlotsRef.current = [];
     handledCallsRef.current.clear();
     activeResponseIdRef.current = null;
     responseRequestedRef.current = false;
