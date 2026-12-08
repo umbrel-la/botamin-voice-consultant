@@ -186,9 +186,6 @@ export default function VoiceConsultant() {
       switch (event.type) {
         case "input_audio_buffer.speech_started":
           setStatus("listening");
-          if (activeResponseIdRef.current) {
-            sendEvent({ type: "response.cancel" });
-          }
           break;
         case "response.created":
           activeResponseIdRef.current = event.response?.id ?? "pending";
@@ -260,7 +257,7 @@ export default function VoiceConsultant() {
           break;
       }
     },
-    [appendAssistantDelta, appendTranscript, finalizeAssistantBubble, handleFunctionCall, requestResponse, runTool, sendEvent],
+    [appendAssistantDelta, appendTranscript, finalizeAssistantBubble, handleFunctionCall, requestResponse, runTool],
   );
 
   const closeTransport = useCallback(() => {
