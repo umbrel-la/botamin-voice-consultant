@@ -8,7 +8,7 @@ import {
 } from "@/lib/business";
 import type { PublicLead, Slot, ToolResult } from "@/lib/lead-types";
 import { SYSTEM_PROMPT } from "@/lib/agent-config";
-import { buildRealtimeTurnInstructions, type RealtimeTurn } from "@/lib/resume-context";
+import { buildRealtimeTurnInstructions, recentVoiceTranscripts, type RealtimeTurn } from "@/lib/resume-context";
 
 type CallStatus =
   | "idle"
@@ -91,6 +91,7 @@ export default function VoiceConsultant() {
   const offeredSlotsRef = useRef<Slot[]>([]);
   const pendingTurnRef = useRef<RealtimeTurn | null>(null);
   const lastTurnTranscriptRef = useRef("");
+  const recentVoiceTranscriptsRef = useRef<string[]>([]);
   const pendingInputsRef = useRef(new Set<string>());
   const processingToolsRef = useRef(false);
 
@@ -146,11 +147,13 @@ export default function VoiceConsultant() {
     if (!turn || activeResponseIdRef.current || responseRequestedRef.current
       || pendingInputsRef.current.size || processingToolsRef.current || channelRef.current?.readyState !== "open") return;
     pendingTurnRef.current = null;
-    lastTurnTranscriptRef.current = turn.transcript ?? "";
+    lastTurnTranscriptRef.current = recentVoiceTranscriptsRef.current.join("\n");
     responseRequestedRef.current = true;
     sendEvent({
       type: "response.create",
-      response: { instructions: buildRealtimeTurnInstructions(SYSTEM_PROMPT, savedLeadRef.current, offeredSlotsRef.current, turn) },
+      response: { instructions: buildRealtimeTurnInstructions(SYSTEM_PROMPT, savedLeadRef.current, offeredSlotsRef.current, {
+        ...turn, transcript: lastTurnTranscriptRef.current || turn.transcript,
+      }) },
     });
   }, [sendEvent]);
 
@@ -262,6 +265,7 @@ export default function VoiceConsultant() {
           pendingInputsRef.current.delete(event.item_id ?? "pending");
           pendingInputsRef.current.delete("pending");
           if (event.transcript) {
+            recentVoiceTranscriptsRef.current = recentVoiceTranscripts(recentVoiceTranscriptsRef.current, event.transcript);
             appendTranscript("user", event.transcript);
             void runTool(
               "save_conversation_context",
@@ -330,6 +334,7 @@ export default function VoiceConsultant() {
     lastTurnTranscriptRef.current = "";
     activeAssistantBubbleRef.current = null;
     if (!resume) {
+      recentVoiceTranscriptsRef.current = [];
       manuallyEndedRef.current = false;
       reconnectAttemptsRef.current = 0;
       setError(null);
@@ -542,6 +547,7 @@ export default function VoiceConsultant() {
     sessionVersionRef.current += 1;
     savedLeadRef.current = null;
     offeredSlotsRef.current = [];
+    recentVoiceTranscriptsRef.current = [];
     handledCallsRef.current.clear();
     activeResponseIdRef.current = null;
     responseRequestedRef.current = false;

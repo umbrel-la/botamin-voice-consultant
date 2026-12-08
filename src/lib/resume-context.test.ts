@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildConversationSummary, buildRealtimeResumeInstructions, buildRealtimeTurnInstructions } from "./resume-context";
+import { buildConversationSummary, buildRealtimeResumeInstructions, buildRealtimeTurnInstructions, recentVoiceTranscripts } from "./resume-context";
 import type { Lead } from "./lead-types";
 
 const lead: Lead = {
@@ -38,5 +38,12 @@ describe("Realtime resume context", () => {
     expect(instructions).toContain("подсвечники");
     expect(instructions).toContain("Следующее недостающее поле — телефон или Telegram");
     expect(instructions).not.toContain("test@example.com");
+  });
+
+  it("keeps exact company wording across consecutive fragments from speech recognition", () => {
+    const parts = ["Мы продаём подсвечники для бизнеса.", "Конверсия 5%, хотим 10%.", "Запишите меня на консультацию."];
+    const recent = parts.reduce<string[]>(recentVoiceTranscripts, []);
+    const instructions = buildRealtimeTurnInstructions("BASE", null, [], { kind: "user", transcript: recent.join("\n") });
+    for (const part of parts) expect(instructions).toContain(part);
   });
 });
