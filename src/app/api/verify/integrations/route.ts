@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCalcomSlots } from "@/lib/calcom";
+import { checkTelegram } from "@/lib/telegram";
 
 export const runtime = "nodejs";
 
@@ -29,18 +30,6 @@ async function checkCalcom(): Promise<Check> {
     const slots = await getCalcomSlots();
     if (!slots.configured) return { configured: false, reachable: false, detail: "not configured" };
     return { configured: true, reachable: true, detail: "reachable" };
-  } catch {
-    return { configured: true, reachable: false, detail: "unreachable" };
-  }
-}
-
-async function checkTelegram(): Promise<Check> {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
-  const chatId = process.env.TELEGRAM_MANAGER_CHAT_ID;
-  if (!token || !chatId) return { configured: false, reachable: false, detail: "not configured" };
-  try {
-    const response = await fetch(`https://api.telegram.org/bot${token}/getMe`, { cache: "no-store" });
-    return { configured: true, reachable: response.ok, detail: response.ok ? "reachable" : `HTTP ${response.status}` };
   } catch {
     return { configured: true, reachable: false, detail: "unreachable" };
   }

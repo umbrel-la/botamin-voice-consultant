@@ -2,6 +2,37 @@ import "server-only";
 
 import type { Lead } from "@/lib/lead-types";
 
+function telegramConfig() {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const chatId = process.env.TELEGRAM_MANAGER_CHAT_ID?.trim();
+  return token && chatId ? { api: `https://api.telegram.org/bot${token}/`, chatId } : null;
+}
+
+export async function checkTelegram() {
+  const config = telegramConfig();
+  if (!config) return { configured: false, reachable: false, detail: "not configured" };
+
+  try {
+    const options = { cache: "no-store" as const, signal: AbortSignal.timeout(8_000) };
+    const chat = new URLSearchParams({ chat_id: config.chatId });
+    const [botResponse, chatResponse] = await Promise.all([
+      fetch(`${config.api}getMe`, options),
+      fetch(`${config.api}getChat?${chat}`, options),
+    ]);
+    const bot = await botResponse.json().catch(() => null) as { ok?: boolean; result?: { username?: string } } | null;
+    if (!botResponse.ok || !bot?.ok) {
+      return { configured: true, reachable: false, detail: `bot check: HTTP ${botResponse.status}` };
+    }
+    const destination = await chatResponse.json().catch(() => null) as { ok?: boolean; result?: { type?: string } } | null;
+    if (!chatResponse.ok || !destination?.ok) {
+      return { configured: true, reachable: false, detail: `destination check: HTTP ${chatResponse.status}`, botUsername: bot.result?.username };
+    }
+    return { configured: true, reachable: true, detail: "destination reachable", botUsername: bot.result?.username, chatType: destination.result?.type };
+  } catch {
+    return { configured: true, reachable: false, detail: "unreachable" };
+  }
+}
+
 export function telegramMessage(lead: Lead) {
   const contact = lead.phone ?? lead.telegram ?? "не уточнено";
   const slot = lead.selectedSlot ? `${lead.selectedSlot.label}, МСК` : "не уточнено";
@@ -22,13 +53,12 @@ export function telegramMessage(lead: Lead) {
 }
 
 export async function notifyTelegram(lead: Lead) {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
-  const chatId = process.env.TELEGRAM_MANAGER_CHAT_ID;
-  if (!token || !chatId) return { configured: false as const };
-  const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+  const config = telegramConfig();
+  if (!config) return { configured: false as const };
+  const response = await fetch(`${config.api}sendMessage`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId, text: telegramMessage(lead) }),
+    body: JSON.stringify({ chat_id: config.chatId, text: telegramMessage(lead) }),
     cache: "no-store",
     signal: AbortSignal.timeout(10_000),
   });
@@ -40,9 +70,10 @@ export async function notifyTelegram(lead: Lead) {
     console.error("Telegram notification rejected", {
       status: response.status,
       message: detail,
-      chatId,
+      leadId: lead.id,
     });
     throw new Error(`Telegram API: ${detail}`);
   }
+  console.info("Telegram accepted booking notification", { leadId: lead.id, messageId: json.result.message_id });
   return { configured: true as const, messageId: String(json.result.message_id) };
 }
